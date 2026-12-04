@@ -1,53 +1,71 @@
 #include "tinycmd.h"
+
 #include <stddef.h>
 
-int tinycmd_init(tinycmd_ctx_t *cmd_ctx, uint8_t *buf, uint16_t max_size, tinycmd_cb_t cb)
+int tinycmd_init(tinycmd_ctx_t *cmd_ctx, uint8_t *buf, uint16_t max_size, tinycmd_cb_t cb, void *user)
 {
-    if (!cmd_ctx || !buf || max_size < 2)
+    if (!cmd_ctx || !buf || max_size < 2u)
+    {
         return -1;
+    }
 
+    cmd_ctx->user = user;
     cmd_ctx->buffer = buf;
     cmd_ctx->max_size = max_size;
-    cmd_ctx->rx_idx = 0;
+    cmd_ctx->rx_idx = 0u;
     cmd_ctx->wait_sync = true;
     cmd_ctx->is_overflow = false;
     cmd_ctx->callback = cb;
+
     return 0;
 }
 
+void tinycmd_reset(tinycmd_ctx_t *cmd_ctx)
+{
+    if (!cmd_ctx)
+    {
+        return;
+    }
+
+    cmd_ctx->rx_idx = 0u;
+    cmd_ctx->wait_sync = true;
+    cmd_ctx->is_overflow = false;
+}
+
 /**
- * @brief 零拷贝、零C库的原地参数切割
+ * @brief 零拷贝、零 libc 依赖的原地参数切割与回调分发
  */
-static void dispatch_cmd(tinycmd_ctx_t *cmd_ctx)
+static void dispatch_cmd(tinycmd_ctx_t *cmd_ctx, uint16_t frame_len)
 {
     int argc = 0;
+#if TINYCMD_MAX_ARGS > 0
     char *argv[TINYCMD_MAX_ARGS];
-    char *cmd_name = NULL;
-
-    // 手动补'\0'
-    cmd_ctx->buffer[cmd_ctx->rx_idx] = '\0';
+#else
+    char *argv[1] = {NULL};
+#endif
     char *p = (char *)cmd_ctx->buffer;
+    char *cmd_name = p;
 
-    // 提取指令名
-    cmd_name = p;
+    /* 补齐整帧字符串结束符 */
+    cmd_ctx->buffer[frame_len] = (uint8_t)'\0';
 
-    // 寻找第一个逗号或者字符串末尾
+    /* 查找命令名后的第一个逗号或末尾 */
     while (*p != '\0' && *p != ',')
     {
         p++;
     }
 
-    // 提取参数
+    /* 若存在逗号，则按逗号原地切割参数 */
     if (*p == ',')
     {
-        *p = '\0'; // 将第一个逗号替换为结束符，斩断指令名
-        p++;       // 指针挪到第一个参数的首字母
+        *p = '\0';
+        p++;
 
+#if TINYCMD_MAX_ARGS > 0
         while (argc < TINYCMD_MAX_ARGS)
         {
-            argv[argc++] = p; // 记录参数起始指针 (哪怕此时 p 直接指向 '\0')
+            argv[argc++] = p;
 
-            // 找下一个逗号，或者寻找末尾
             while (*p != '\0' && *p != ',')
             {
                 p++;
@@ -55,64 +73,75 @@ static void dispatch_cmd(tinycmd_ctx_t *cmd_ctx)
 
             if (*p == '\0')
             {
-                break; // 已经到了整句结尾，完美退出
+                break;
             }
-            else if (*p == ',')
-            {
-                *p = '\0'; // 斩断当前参数
-                p++;       // 挪到下一个参数首字母
-            }
+
+            *p = '\0';
+            p++;
         }
+#endif
     }
 
-    // 执行回调
-    if (cmd_name[0] != '\0' && cmd_ctx->callback)
+    /* 命令名非空且存在回调时触发调用 */
+    if (cmd_name[0] != '\0' && cmd_ctx->callback != NULL)
     {
-        cmd_ctx->callback(cmd_name, argc, argv);
+        cmd_ctx->callback(cmd_ctx->user, cmd_name, argc, argv);
     }
 }
 
-/**
- * @brief 注入函数，放在中断或线程中按字节注入
- */
 void tinycmd_feed_byte(tinycmd_ctx_t *cmd_ctx, uint8_t byte)
 {
-    if (!cmd_ctx || !cmd_ctx->buffer)
-        return;
-
-    // 抢占式同步，收到$即重新开始处理
-    if (byte == '$')
+    if (!cmd_ctx || !cmd_ctx->buffer || cmd_ctx->max_size < 2u)
     {
-        cmd_ctx->rx_idx = 0;
+        return;
+    }
+
+    /* 抢占式同步：任何时候收到 '$' 都立即开始新帧 */
+    if (byte == (uint8_t)'$')
+    {
+        cmd_ctx->rx_idx = 0u;
         cmd_ctx->wait_sync = false;
         cmd_ctx->is_overflow = false;
         return;
     }
 
-    // 未收到$无需处理
+    /* 未同步前丢弃所有非 '$' 噪声 */
     if (cmd_ctx->wait_sync)
-        return;
-
-    // \r 或 \n 都可以作为结束信号
-    if (byte == '\r' || byte == '\n')
     {
-        // 命令长度不为0且没有溢出才处理
-        if (cmd_ctx->rx_idx > 0 && !cmd_ctx->is_overflow)
-        {
-            dispatch_cmd(cmd_ctx);
-        }
-
-        // 处理完成后等待下一个$
-        cmd_ctx->wait_sync = true;
-
         return;
     }
 
-    // 正常字符入队
+    /* '\r' 或 '\n' 均视为帧结束符 */
+    if (byte == (uint8_t)'\r' || byte == (uint8_t)'\n')
+    {
+        bool valid_frame = (cmd_ctx->rx_idx > 0u) && !cmd_ctx->is_overflow;
+        uint16_t frame_len = cmd_ctx->rx_idx;
+
+        /* 先复位状态机再执行回调，避免状态残留 */
+        cmd_ctx->wait_sync = true;
+        cmd_ctx->rx_idx = 0u;
+        cmd_ctx->is_overflow = false;
+
+        if (valid_frame)
+        {
+            dispatch_cmd(cmd_ctx, frame_len);
+        }
+        return;
+    }
+
+    /* ASCII 文本帧不允许内嵌 NUL 字节，收到 0x00 视作异常帧并立即丢弃 */
+    if (byte == 0u)
+    {
+        cmd_ctx->wait_sync = true;
+        cmd_ctx->rx_idx = 0u;
+        cmd_ctx->is_overflow = false;
+        return;
+    }
+
+    /* 正常字符入队，预留 1 字节给末尾 '\0' */
     if (!cmd_ctx->is_overflow)
     {
-        // 留出最后一个字节给最终的 '\0'
-        if (cmd_ctx->rx_idx < (cmd_ctx->max_size - 1))
+        if ((uint32_t)cmd_ctx->rx_idx + 1u < (uint32_t)cmd_ctx->max_size)
         {
             cmd_ctx->buffer[cmd_ctx->rx_idx++] = byte;
         }
@@ -123,16 +152,14 @@ void tinycmd_feed_byte(tinycmd_ctx_t *cmd_ctx, uint8_t byte)
     }
 }
 
-/**
- * @brief 一次性注入一段数据块 (适用于 DMA 或 RTOS 队列读取)
- * @param data 连续数据缓冲区的指针
- * @param len  本次收到的数据总长度
- */
 void tinycmd_feed_chunk(tinycmd_ctx_t *cmd_ctx, const uint8_t *data, uint16_t len)
 {
-    if (!cmd_ctx || !data || len == 0) return;
-    
-    for (uint16_t i = 0; i < len; i++)
+    if (!cmd_ctx || !data || len == 0u)
+    {
+        return;
+    }
+
+    for (uint16_t i = 0u; i < len; i++)
     {
         tinycmd_feed_byte(cmd_ctx, data[i]);
     }

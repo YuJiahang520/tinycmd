@@ -1,463 +1,253 @@
 # tinycmd
 
-> 一个轻量级、零拷贝、零动态内存的串口命令解析器，适用于 MCU、Bootloader、RTOS 和工业控制设备。
+> 一个轻量级、零拷贝、零动态内存、零 libc 依赖的 C99 串口命令解析器与可选命令分发引擎，适用于 MCU、Bootloader、RTOS 和工业控制设备。
 
 ## 简介
 
-tinycmd 是一个基于状态机（State Machine）的串口命令解析模块，用于将连续的字节流解析为命令（Command）和参数（Arguments）。
+`tinycmd` 采用**两层解耦架构**：
 
-模块采用**零动态内存（No malloc）**、**零拷贝参数切割（Zero-Copy）**以及**抢占式同步（Resync）**设计，可直接运行于 STM32、RISC-V、裸机、FreeRTOS、RT-Thread 等嵌入式平台。
+1. **核心解析层（[src/tinycmd.h](src/tinycmd.h) / [src/tinycmd.c](src/tinycmd.c)）**
+   纯标准 ISO C99，仅依赖 `<stdint.h>`、`<stdbool.h>`、`<stddef.h>`，零 `malloc`、零 libc 依赖、零编译器扩展。负责帧同步、原地零拷贝参数切割、溢出保护与状态机恢复。
+2. **可选命令分发层（[src/tinycmd_dispatch.h](src/tinycmd_dispatch.h) / [src/tinycmd_dispatch.c](src/tinycmd_dispatch.c)）**
+   同样零 libc 依赖，提供两种命令分发方式：
+   - **静态命令表（`tinycmd_table_callback` / `tinycmd_dispatch_table`）**：100% 纯 C99，任何编译器开箱即用，无需修改链接脚本；
+   - **编译期自定义段自动注册（`TINYCMD_EXPORT` / `tinycmd_execute` / `tinycmd_export_callback`）**：类似 RT-Thread / Linux 的去中心化命令注册，自动支持 Windows（MinGW/MSVC）、Linux ELF、macOS 与嵌入式 MCU（GCC/Clang/ARM Compiler 6），并提供 `tinycmd_foreach_export()` 方便实现 `$HELP`。
 
 典型应用场景：
 
 - Bootloader 升级命令
 - 串口 CLI（Command Line Interface）
-- 工业设备调试接口
-- 产线测试（Factory Test）
-- MCU 与上位机通信
-- UART DMA 数据解析
+- 工业设备调试接口与产线测试（Factory Test）
+- MCU 与上位机通信 / UART DMA 数据解析
 
 ---
 
-## 特性
+## 核心特性
 
-- **零动态内存**：所有缓冲区由用户提供，无 `malloc/free`。
-- **零拷贝解析**：参数直接指向接收缓冲区，不进行字符串复制。
-- **状态机解析**：支持连续字节流、半包、粘包解析。
-- **抢占式同步**：收到新的 `$` 后立即重新同步。
-- **自动恢复**：缓冲区溢出后自动恢复至下一帧。
-- **无 libc 依赖**：协议层不依赖 `strtok()`、`atoi()` 等函数。
-- **高可移植性**：仅依赖 `stdint.h` 和 `stdbool.h`。
+- **零动态内存**：所有缓冲区由调用方提供，无 `malloc/free`。
+- **零拷贝解析**：`cmd_name` 与 `argv[]` 直接指向接收缓冲区，原地替换 `,` 为 `'\0'`。
+- **纯 C99 与零 libc 依赖**：核心层与分发层均不依赖 `strtok()`、`strcmp()`、`atoi()`，且兼容 C++（`extern "C"`）。
+- **多实例隔离**：全链路透传 `void *user` 上下文指针，多路 UART / USB CDC 可复用同一套回调。
+- **健壮的状态机**：支持半包、粘包、`\r`/`\n`/`\r\n`、`$` 抢占式重同步、内嵌 `0x00` 异常帧拒收以及缓冲区溢出自动恢复。
 
 ---
 
-# 协议格式
+## 目录结构
 
-协议采用 ASCII 文本格式。
-
+```text
+tinycmd/
+├── src/
+│   ├── tinycmd.h              # 核心解析器接口（纯 C99）
+│   ├── tinycmd.c              # 核心状态机与原地切割实现
+│   ├── tinycmd_dispatch.h     # 可选命令分发与 TINYCMD_EXPORT 接口
+│   └── tinycmd_dispatch.c     # 静态表与跨平台自定义段查表实现
+├── examples/
+│   ├── pc_terminal.c          # PC 交互式终端示例（演示 TINYCMD_EXPORT 与 $HELP）
+│   └── stm32_hal_uart.c       # STM32 HAL 串口示例（ISR + SPSC RingBuffer + 主循环解析）
+├── tests/
+│   ├── test_tinycmd.c         # 全面单元测试与确定性 Fuzz 测试套件
+│   └── test_dispatch_extra.c  # 跨翻译单元 TINYCMD_EXPORT 验证
+├── main.c                     # 测试运行入口（透传退出码）
+└── CMakeLists.txt             # CMake 构建配置（tinycmd 库 / CTest / 示例）
 ```
+
+---
+
+## 协议格式
+
+协议采用 ASCII 文本格式：
+
+```text
 $CMD,arg1,arg2,arg3\r
-```
-
-或
-
-```
 $CMD,arg1,arg2\n
+$CMD,arg1,arg2\r\n
 ```
-
-其中：
 
 | 符号 | 说明 |
 |------|------|
-| `$` | 帧起始符 |
-| `,` | 参数分隔符 |
-| `\r` 或 `\n` | 帧结束符 |
+| `$` | 帧起始符（任何时刻收到都会立即抢占并重同步） |
+| `,` | 参数分隔符（连续逗号保留空参数 `""`） |
+| `\r` 或 `\n` | 帧结束符（`\r\n` 仅触发一次回调） |
+| `0x00` | 非法内嵌 NUL 字节，触发异常帧丢弃并等待下一个 `$` |
 
-例如：
+示例解析结果：
 
-```
-$LED,1\r
-$RESET\r
-$SET,100,200,300\r
-```
-
-解析结果：
-
-| 输入 | cmd_name | 参数 |
-|------|----------|------|
-| `$LED,1\r` | `LED` | `1` |
-| `$RESET\r` | `RESET` | 无 |
-| `$SET,100,200,300\r` | `SET` | `100` `200` `300` |
+| 输入 | `cmd_name` | `argc` | `argv` |
+|------|------------|--------|--------|
+| `$LED,1\r` | `"LED"` | `1` | `["1"]` |
+| `$RESET\r` | `"RESET"` | `0` | 无 |
+| `$CMD,1,,3\r` | `"CMD"` | `3` | `["1", "", "3"]` |
+| `noise$HALF$OK\r` | `"OK"` | `0` | 无 |
 
 ---
 
-# 工作流程
+## 快速开始
 
-整个解析流程如下：
-
-```
-等待 '$'
-    │
-    ▼
-开始缓存数据
-    │
-    ▼
-持续接收字符
-    │
-    ▼
-遇到 '\r' 或 '\n'
-    │
-    ▼
-缓冲区末尾补 '\0'
-    │
-    ▼
-原地切割参数（Zero-Copy）
-    │
-    ▼
-调用用户回调
-```
-
-整个过程中不会发生任何字符串复制。
-
-例如：
-
-原始缓冲区：
-
-```
-LED,100,200
-```
-
-解析后缓冲区变为：
-
-```
-LED\0100\0200\0
-```
-
-此时：
-
-- `cmd_name → "LED"`
-- `argv[0] → "100"`
-- `argv[1] → "200"`
-
-所有参数均直接指向接收缓冲区。
-
----
-
-# 快速开始
-
-## 1. 创建缓冲区
+### 方式 1：仅使用核心解析器（自定义回调）
 
 ```c
+#include "tinycmd.h"
+#include <stdio.h>
+
 static uint8_t cmd_buffer[256];
 static tinycmd_ctx_t cmd_ctx;
-```
 
-## 2. 实现回调
-
-```c
-void tiny_cmd_cb(const char *cmd_name, int argc, char *argv[])
+static void on_cmd(void *user, const char *cmd_name, int argc, char *argv[])
 {
+    (void)user;
     printf("CMD=%s\n", cmd_name);
-
     for (int i = 0; i < argc; i++)
     {
         printf("ARG[%d]=%s\n", i, argv[i]);
     }
 }
-```
 
-## 3. 初始化解析器
-
-```c
-tinycmd_init(
-    &cmd_ctx,
-    cmd_buffer,
-    sizeof(cmd_buffer),
-    tiny_cmd_cb);
-```
-
-## 4. 注入串口数据
-
-### 单字节接收
-
-适用于 UART 中断。
-
-```c
-tinycmd_feed_byte(&cmd_ctx, byte);
-```
-
-### DMA 或连续缓冲区
-
-```c
-tinycmd_feed_chunk(&cmd_ctx, data, len);
-```
-
-内部仍然使用统一状态机，因此解析行为完全一致。
-
----
-
-# API 说明
-
-## tinycmd_init()
-
-初始化解析器。
-
-```c
-int tinycmd_init(
-    tinycmd_ctx_t *cmd_ctx,
-    uint8_t *buf,
-    uint16_t max_size,
-    tinycmd_cb_t cb);
-```
-
-参数说明：
-
-| 参数 | 说明 |
-|------|------|
-| `cmd_ctx` | 解析器对象 |
-| `buf` | 用户提供缓冲区 |
-| `max_size` | 缓冲区大小 |
-| `cb` | 命令解析完成回调 |
-
-返回值：
-
-| 返回值 | 说明 |
-|--------|------|
-| `0` | 初始化成功 |
-| `-1` | 参数错误 |
-
----
-
-## tinycmd_feed_byte()
-
-注入单个字节。
-
-```c
-void tinycmd_feed_byte(tinycmd_ctx_t *cmd_ctx, uint8_t byte);
-```
-
-适用于：
-
-- UART 中断
-- 字节流解析
-
----
-
-## tinycmd_feed_chunk()
-
-注入连续数据。
-
-```c
-void tinycmd_feed_chunk(
-    tinycmd_ctx_t *cmd_ctx,
-    const uint8_t *data,
-    uint16_t len);
-```
-
-适用于：
-
-- UART DMA
-- RTOS 消息队列
-- USB CDC
-- 上位机模拟输入
-
----
-
-# 状态机设计
-
-解析器内部维护三个核心状态：
-
-| 状态 | 作用 |
-|------|------|
-| `wait_sync` | 等待新的 `$` |
-| `rx_idx` | 当前缓冲区写入位置 |
-| `is_overflow` | 缓冲区溢出标志 |
-
-状态切换逻辑如下：
-
-| 收到数据 | 行为 |
-|----------|------|
-| `$` | 立即重新同步 |
-| 普通字符 | 写入缓冲区 |
-| `,` | 继续缓存 |
-| `\r/\n` | 触发解析 |
-| 缓冲区满 | 进入 Overflow |
-
----
-
-# 抢占式同步（Resync）
-
-这是 tinycmd 的核心设计之一。
-
-例如：
-
-```
-abcdef123$LED,1\r
-```
-
-前面的垃圾数据会被全部丢弃，仅解析：
-
-```
-LED,1
-```
-
-再例如：
-
-```
-$ABC,123$RESET\r
-```
-
-收到第二个 `$` 后：
-
-- 放弃未完成的 `ABC`
-- 立即开始解析 `RESET`
-
-这种机制能够快速恢复：
-
-- 丢字节
-- 串口干扰
-- 半包错误
-- 通信异常
-
-无需依赖超时机制。
-
----
-
-# Buffer Overflow 处理
-
-当接收数据超过缓冲区容量时：
-
-1. 停止继续写入；
-2. 标记 Overflow；
-3. 丢弃当前帧剩余数据；
-4. 等待下一次 `\r/\n`；
-5. 自动恢复同步。
-
-例如：
-
-```
-$AAAAAAAAAAAA...(超长)...AAAA\r
-```
-
-模块不会发生：
-
-- 数组越界
-- 内存覆盖
-- 非法回调
-
-随后仍可正常解析下一条命令：
-
-```
-$RECOVER,1\r
-```
-
----
-
-# 参数解析
-
-参数使用逗号分隔。
-
-例如：
-
-```
-$SET,100,200,300\r
-```
-
-回调收到：
-
-```c
-cmd_name = "SET"
-
-argc = 3
-
-argv[0] = "100"
-argv[1] = "200"
-argv[2] = "300"
-```
-
-连续逗号会保留空参数。
-
-例如：
-
-```
-$CMD,1,,3\r
-```
-
-解析结果：
-
-```text
-argv[0] = "1"
-argv[1] = ""
-argv[2] = "3"
-```
-
-协议层不会主动转换数据类型，参数内容保持原始字符串，由应用层决定如何处理。
-
----
-
-# 设计原则
-
-tinycmd 坚持协议层职责单一。
-
-协议层负责：
-
-- 帧同步
-- 参数切割
-- 状态管理
-- 边界保护
-
-协议层不负责：
-
-- 字符串转整数
-- 参数合法性检查
-- 命令分发
-- 业务逻辑
-
-例如：
-
-```c
-void cmd_led(int argc, char *argv[])
+void app_init(void)
 {
-    int value = atoi(argv[0]);
+    tinycmd_init(&cmd_ctx, cmd_buffer, (uint16_t)sizeof(cmd_buffer), on_cmd, NULL);
+}
+
+/* 字节流或 DMA 块喂入 */
+void on_uart_rx(const uint8_t *data, uint16_t len)
+{
+    tinycmd_feed_chunk(&cmd_ctx, data, len);
 }
 ```
 
-参数转换建议放在应用层完成，使协议模块保持通用性。
+### 方式 2：使用静态命令表（零链接脚本依赖，全编译器通用）
+
+```c
+#include "tinycmd.h"
+#include "tinycmd_dispatch.h"
+
+static void cmd_led(void *user, const char *cmd_name, int argc, char *argv[]) { /* ... */ }
+static void cmd_unknown(void *user, const char *cmd_name, int argc, char *argv[]) { /* ... */ }
+
+static const tinycmd_entry_t s_cmds[] = {
+    {"LED", cmd_led, "Control LED: $LED,<0|1>"},
+};
+
+static tinycmd_table_t s_table = {
+    s_cmds,
+    sizeof(s_cmds) / sizeof(s_cmds[0]),
+    NULL,        /* 透传给各命令的 user 指针 */
+    cmd_unknown, /* 未命中命令时的兜底回调（可为 NULL） */
+};
+
+void app_init(void)
+{
+    tinycmd_init(&cmd_ctx, cmd_buffer, (uint16_t)sizeof(cmd_buffer), tinycmd_table_callback, &s_table);
+}
+```
+
+### 方式 3：使用 `TINYCMD_EXPORT` 编译期自动注册
+
+```c
+#include "tinycmd.h"
+#include "tinycmd_dispatch.h"
+
+static void cmd_led(void *user, const char *cmd_name, int argc, char *argv[]) { /* ... */ }
+
+TINYCMD_EXPORT(LED, cmd_led, "Control LED: $LED,<0|1>");
+/* 命令名含非 C 标识符字符时可使用 TINYCMD_EXPORT_NAMED */
+TINYCMD_EXPORT_NAMED(sys_ver, "sys.ver", cmd_ver, "Query firmware version");
+
+/* 直接绑定内置回调（或自定义包装函数调用 tinycmd_execute 处理未知命令） */
+void app_init(void *app_ctx)
+{
+    tinycmd_init(&cmd_ctx, cmd_buffer, (uint16_t)sizeof(cmd_buffer), tinycmd_export_callback, app_ctx);
+}
+```
+
+#### 嵌入式 ELF 链接脚本配置（仅使用 `TINYCMD_EXPORT` 时）
+
+桌面 Linux / macOS / Windows（MinGW & MSVC）下无需修改链接脚本。
+在嵌入式 MCU（STM32 / RISC-V + GNU `ld` 且开启 `--gc-sections`）中，请在 `.ld` 文件的 `.rodata` 段内加入：
+
+```ld
+. = ALIGN(4);
+__start_tinycmd_tab = .;
+KEEP(*(tinycmd_tab))
+__stop_tinycmd_tab = .;
+```
+
+若习惯使用排序段锚点模式，可定义 `-DTINYCMD_EXPORT_USE_ANCHORS` 并在 `.ld` 中使用 `KEEP(*(SORT(.tinycmd_tab.*)))`。
+若目标平台不支持自定义段，可定义 `-DTINYCMD_ENABLE_EXPORT=0` 仅保留静态命令表。
+
+> 注意：若将包含 `TINYCMD_EXPORT` 的模块打入 `.a` 静态库且未直接引用其符号，链接时需对该库使用 `--whole-archive`（或直接以目标文件形式参与链接）。
 
 ---
 
-# 内存占用
+## API 速览
 
-解析器本身仅包含少量状态变量。
+### 核心解析层（[tinycmd.h](src/tinycmd.h)）
 
-| 项目 | 大小 |
-|------|------|
-| `tinycmd_ctx_t` | 约 12~16 Bytes（与编译器有关） |
-| 命令缓冲区 | 用户自定义 |
-| 动态内存 | 0 |
+- `int tinycmd_init(tinycmd_ctx_t *cmd_ctx, uint8_t *buf, uint16_t max_size, tinycmd_cb_t cb, void *user)`
+  初始化上下文；`max_size` 至少为 2（预留 1 字节给末尾 `'\0'`），成功返回 `0`，非法参数返回 `-1`。
+- `void tinycmd_reset(tinycmd_ctx_t *cmd_ctx)`
+  主动丢弃当前半包并复位状态机回等待 `$` 状态。
+- `void tinycmd_feed_byte(tinycmd_ctx_t *cmd_ctx, uint8_t byte)`
+  按单字节喂入数据流。
+- `void tinycmd_feed_chunk(tinycmd_ctx_t *cmd_ctx, const uint8_t *data, uint16_t len)`
+  按连续数据块喂入数据流。
 
-适用于 RAM 较小的 MCU。
+### 分发层（[tinycmd_dispatch.h](src/tinycmd_dispatch.h)）
 
----
-
-# 测试覆盖
-
-项目已覆盖以下测试场景：
-
-- 普通命令
-- 无参数命令
-- 多参数命令
-- 半包解析
-- 粘包解析
-- 噪声恢复
-- 抢占同步
-- CR/LF/CRLF
-- Buffer Overflow
-- Overflow 恢复
-- 最大参数数量
-- 空参数解析
-- 特殊字符串
-- 连续数据流解析
-
-建议后续继续增加：
-
-- Fuzz（随机数据）测试
-- 长时间压力测试
-- 多平台 CI 自动测试
+- `int tinycmd_dispatch_table(const tinycmd_entry_t *entries, size_t count, void *user, const char *cmd_name, int argc, char *argv[])`
+- `void tinycmd_table_callback(void *user, const char *cmd_name, int argc, char *argv[])`
+- `TINYCMD_EXPORT(name, function, description)` / `TINYCMD_EXPORT_NAMED(id, name_str, function, description)`
+- `int tinycmd_execute(void *user, const char *cmd_name, int argc, char *argv[])`
+- `void tinycmd_export_callback(void *user, const char *cmd_name, int argc, char *argv[])`
+- `void tinycmd_foreach_export(tinycmd_iter_cb_t iter, void *user)` / `size_t tinycmd_export_count(void)`
 
 ---
 
-# 注意事项
+## 构建与测试
 
-1. `cmd_name` 与 `argv[]` 指向内部解析缓冲区，仅在当前回调期间有效。
-2. 如需长期保存参数，请由应用层自行复制。
-3. 缓冲区至少应能容纳完整的一条命令，并预留一个字节用于 `'\0'`（模块内部已自动处理）。
-4. 建议根据实际协议长度合理配置缓冲区大小。
+使用 CMake 构建库、单元测试与 PC 示例：
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+运行 PC 交互终端示例：
+
+```bash
+./build/pc_terminal
+```
+
+测试套件（58 项断言）覆盖：
+- 基础无参/单参/多参解析、空参数与连续逗号、空命令拦截
+- `\r` / `\n` / `\r\n` / `\n\r` 单次触发验证
+- 噪声过滤、`$` 抢占重同步、`tinycmd_reset()`
+- 缓冲区溢出、溢出中途 `$` 抢占、精确 `max_size - 1` / `max_size` / `max_size == 2` 边界
+- `TINYCMD_MAX_ARGS` 截断与末参数封口验证
+- `feed_chunk` 跨块拼帧、单块多帧逐帧校验、`len == 0`
+- 多上下文 `user` 指针隔离、内嵌 `0x00` 异常帧拒收与恢复
+- 静态表分发（含 `on_unknown`）、`TINYCMD_EXPORT` 跨翻译单元自动注册与遍历
+- 1000 帧连续压力测试 + 20,000 字节确定性模糊测试（Fuzz）
 
 ---
 
-# License
+## 内存占用与注意事项
 
-可自由用于个人项目、学习项目及工业项目。
+| 项目 | 32-bit MCU | 64-bit 主机 |
+|------|------------|-------------|
+| `tinycmd_ctx_t` | 20 Bytes | 32 Bytes |
+| `tinycmd_entry_t`（Flash） | 12 Bytes（段内指针 +4B） | 24 Bytes（段内指针 +8B） |
+| 命令接收缓冲区 | 用户自定义 | 用户自定义 |
+| 动态内存 | 0 | 0 |
 
-建议在修改协议行为后同步完善回归测试，以确保状态机行为保持一致。
+注意事项：
+
+1. `cmd_name` 与 `argv[]` 指向接收缓冲区，仅在当前回调期间有效；如需跨回调保存请自行拷贝。
+2. 回调在 `tinycmd_feed_*()` 内同步执行。**切勿在 UART 中断回调里直接调用阻塞发送（如 `HAL_UART_Transmit`）**，应参考 [examples/stm32_hal_uart.c](examples/stm32_hal_uart.c) 使用 RingBuffer 将中断接收与主循环解析解耦。
+3. 可通过 `-DTINYCMD_MAX_ARGS=N` 按需调整单条命令最大参数数量（默认 `8`，支持设为 `0`）。
+
+---
+
+## License
+
+本项目采用 [MIT License](LICENSE) 开源，可自由用于个人、学习及商业/工业项目。
